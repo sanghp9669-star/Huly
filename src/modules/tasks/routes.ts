@@ -5,7 +5,9 @@ import { z } from 'zod';
 import { db } from '../../db/index.ts';
 import {
   activityLogs,
+  milestones,
   projects,
+  sprints,
   taskComments,
   tasks,
   users,
@@ -13,6 +15,8 @@ import {
   workspaceMemberships,
 } from '../../db/schema.ts';
 import { requireAuth, type AuthRequest } from '../../middleware/auth.ts';
+import { broadcastToWorkspace } from '../../realtime/hub.ts';
+import { runAutomationsForEvent } from '../automation/engine.ts';
 import {
   canWriteWorkspaceContent,
   getWorkspaceMembership,
@@ -22,6 +26,8 @@ const createTaskSchema = z.object({
   title: z.string().trim().min(1, 'Task title is required.').max(200),
   description: z.string().max(10000).optional(),
   statusId: z.number().int().positive().optional(),
+  sprintId: z.number().int().positive().nullable().optional(),
+  milestoneId: z.number().int().positive().nullable().optional(),
   priority: z.enum(['urgent', 'high', 'medium', 'low', 'none']).default('medium'),
   issueType: z.enum(['task', 'bug', 'feature', 'improvement']).default('task'),
   assigneeId: z.number().int().positive().nullable().optional(),
@@ -33,6 +39,8 @@ const updateTaskSchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
   description: z.string().max(10000).optional(),
   statusId: z.number().int().positive().optional(),
+  sprintId: z.number().int().positive().nullable().optional(),
+  milestoneId: z.number().int().positive().nullable().optional(),
   priority: z.enum(['urgent', 'high', 'medium', 'low', 'none']).optional(),
   issueType: z.enum(['task', 'bug', 'feature', 'improvement']).optional(),
   assigneeId: z.number().int().positive().nullable().optional(),
@@ -96,6 +104,10 @@ async function fetchHydratedTasks(workspaceId: number, projectId?: number, searc
       reporterName: reporterUser.name,
       storyPoints: tasks.storyPoints,
       dueDate: tasks.dueDate,
+      sprintId: tasks.sprintId,
+      sprintName: sprints.name,
+      milestoneId: tasks.milestoneId,
+      milestoneTitle: milestones.title,
       position: tasks.position,
       archivedAt: tasks.archivedAt,
       createdAt: tasks.createdAt,
@@ -104,6 +116,8 @@ async function fetchHydratedTasks(workspaceId: number, projectId?: number, searc
     .from(tasks)
     .innerJoin(projects, eq(tasks.projectId, projects.id))
     .innerJoin(workflowStatuses, eq(tasks.statusId, workflowStatuses.id))
+    .leftJoin(sprints, eq(tasks.sprintId, sprints.id))
+    .leftJoin(milestones, eq(tasks.milestoneId, milestones.id))
     .leftJoin(assigneeUser, eq(tasks.assigneeId, assigneeUser.id))
     .leftJoin(reporterUser, eq(tasks.reporterId, reporterUser.id))
     .where(and(...conditions))
@@ -248,6 +262,8 @@ tasksRouter.post('/projects/:projectId/tasks', async (req: AuthRequest, res) => 
           title: parsed.data.title,
           description: parsed.data.description ?? '',
           statusId: resolvedStatusId,
+          sprintId: parsed.data.sprintId ?? null,
+          milestoneId: parsed.data.milestoneId ?? null,
           priority: parsed.data.priority,
           issueType: parsed.data.issueType,
           assigneeId: parsed.data.assigneeId ?? null,
@@ -272,8 +288,25 @@ tasksRouter.post('/projects/:projectId/tasks', async (req: AuthRequest, res) => 
       return inserted;
     });
 
+    await runAutomationsForEvent({
+      workspaceId,
+      projectId,
+      triggerType: 'task.created',
+      actorId: req.authUser!.id,
+      task: {
+        id: createdTask.id,
+        identifier: createdTask.identifier,
+        title: createdTask.title,
+        priority: createdTask.priority,
+        issueType: createdTask.issueType,
+        assigneeId: createdTask.assigneeId,
+      },
+    });
+
     const hydrated = await fetchHydratedTasks(workspaceId, projectId);
     const createdHydrated = hydrated.find((t) => t.id === createdTask.id) ?? createdTask;
+
+    broadcastToWorkspace(workspaceId, 'task:created', { task: createdHydrated });
 
     res.status(201).json({ task: createdHydrated });
   } catch (error) {
@@ -427,6 +460,8 @@ tasksRouter.patch('/tasks/:taskId', async (req: AuthRequest, res) => {
     if (parsed.data.title !== undefined) updateValues.title = parsed.data.title;
     if (parsed.data.description !== undefined) updateValues.description = parsed.data.description;
     if (parsed.data.statusId !== undefined) updateValues.statusId = parsed.data.statusId;
+    if (parsed.data.sprintId !== undefined) updateValues.sprintId = parsed.data.sprintId;
+    if (parsed.data.milestoneId !== undefined) updateValues.milestoneId = parsed.data.milestoneId;
     if (parsed.data.priority !== undefined) updateValues.priority = parsed.data.priority;
     if (parsed.data.issueType !== undefined) updateValues.issueType = parsed.data.issueType;
     if (parsed.data.assigneeId !== undefined) updateValues.assigneeId = parsed.data.assigneeId;
@@ -471,8 +506,58 @@ tasksRouter.patch('/tasks/:taskId', async (req: AuthRequest, res) => {
       }
     });
 
+    const preList = await fetchHydratedTasks(workspaceId, existingTask.projectId, undefined, undefined, undefined, true);
+    const updatedPre = preList.find((t) => t.id === taskId);
+
+    if (
+      updatedPre &&
+      parsed.data.statusId !== undefined &&
+      parsed.data.statusId !== existingTask.statusId
+    ) {
+      await runAutomationsForEvent({
+        workspaceId,
+        projectId: existingTask.projectId,
+        triggerType: 'task.status_changed',
+        actorId: req.authUser!.id,
+        task: {
+          id: updatedPre.id,
+          identifier: updatedPre.identifier,
+          title: updatedPre.title,
+          priority: updatedPre.priority,
+          issueType: updatedPre.issueType,
+          statusSlug: updatedPre.statusSlug,
+          assigneeId: updatedPre.assigneeId,
+        },
+      });
+    }
+
+    if (
+      updatedPre &&
+      parsed.data.priority !== undefined &&
+      parsed.data.priority !== existingTask.priority
+    ) {
+      await runAutomationsForEvent({
+        workspaceId,
+        projectId: existingTask.projectId,
+        triggerType: 'task.priority_changed',
+        actorId: req.authUser!.id,
+        task: {
+          id: updatedPre.id,
+          identifier: updatedPre.identifier,
+          title: updatedPre.title,
+          priority: updatedPre.priority,
+          issueType: updatedPre.issueType,
+          statusSlug: updatedPre.statusSlug,
+          assigneeId: updatedPre.assigneeId,
+        },
+      });
+    }
+
     const list = await fetchHydratedTasks(workspaceId, existingTask.projectId, undefined, undefined, undefined, true);
     const updatedTask = list.find((t) => t.id === taskId);
+    if (updatedTask) {
+      broadcastToWorkspace(workspaceId, 'task:updated', { task: updatedTask });
+    }
     res.json({ task: updatedTask });
   } catch (error) {
     console.error('Failed to update task:', error);
@@ -505,6 +590,7 @@ tasksRouter.delete('/tasks/:taskId', async (req: AuthRequest, res) => {
       return;
     }
 
+    broadcastToWorkspace(workspaceId, 'task:deleted', { deletedId: deleted.id });
     res.json({ deletedId: deleted.id, identifier: deleted.identifier });
   } catch (error) {
     console.error('Failed to delete task:', error);

@@ -17,7 +17,7 @@ export interface AuthRequest extends Request {
   authUser?: AuthenticatedUser;
 }
 
-async function upsertFirebaseUser(
+export async function upsertExternalUser(
   uid: string,
   email: string,
   displayName?: string,
@@ -69,30 +69,49 @@ async function upsertFirebaseUser(
     return updated[0];
   }
 
-  const inserted = await db
-    .insert(users)
-    .values({
-      uid,
-      email: normalizedEmail,
-      name: safeName,
-      avatarColor: pickAvatarColor(normalizedEmail),
-    })
-    .onConflictDoUpdate({
-      target: users.uid,
-      set: {
+  try {
+    const inserted = await db
+      .insert(users)
+      .values({
+        uid,
         email: normalizedEmail,
-        updatedAt: new Date(),
-      },
-    })
-    .returning({
-      id: users.id,
-      uid: users.uid,
-      email: users.email,
-      name: users.name,
-      avatarColor: users.avatarColor,
-    });
+        name: safeName,
+        avatarColor: pickAvatarColor(normalizedEmail),
+      })
+      .onConflictDoUpdate({
+        target: users.uid,
+        set: {
+          email: normalizedEmail,
+          updatedAt: new Date(),
+        },
+      })
+      .returning({
+        id: users.id,
+        uid: users.uid,
+        email: users.email,
+        name: users.name,
+        avatarColor: users.avatarColor,
+      });
 
-  return inserted[0];
+    return inserted[0];
+  } catch (err) {
+    // Handle concurrent race if another request inserted the same email milliseconds earlier
+    const retryByEmail = await db
+      .select({
+        id: users.id,
+        uid: users.uid,
+        email: users.email,
+        name: users.name,
+        avatarColor: users.avatarColor,
+      })
+      .from(users)
+      .where(eq(users.email, normalizedEmail))
+      .limit(1);
+    if (retryByEmail[0]) {
+      return retryByEmail[0];
+    }
+    throw err;
+  }
 }
 
 export const requireAuth = async (
@@ -153,7 +172,7 @@ export const requireAuth = async (
       res.status(401).json({ error: 'Authenticated account lacks an email.' });
       return;
     }
-    req.authUser = await upsertFirebaseUser(
+    req.authUser = await upsertExternalUser(
       decoded.uid,
       decoded.email,
       decoded.name,

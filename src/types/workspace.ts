@@ -85,6 +85,10 @@ export interface TaskItem {
   reporterName: string | null;
   storyPoints: number | null;
   dueDate: string | null;
+  sprintId: number | null;
+  sprintName: string | null;
+  milestoneId: number | null;
+  milestoneTitle: string | null;
   position: number;
   archivedAt: string | null;
   createdAt: string;
@@ -111,3 +115,134 @@ export interface ActivityEntry {
   actorEmail?: string | null;
   actorAvatarColor?: string | null;
 }
+
+export interface SprintItem {
+  id: number;
+  workspaceId: number;
+  projectId: number;
+  projectName: string;
+  projectKey: string;
+  name: string;
+  goal: string;
+  status: 'planned' | 'active' | 'completed';
+  startDate: string | null;
+  endDate: string | null;
+  capacityPoints: number | null;
+  createdAt: string;
+  completedAt: string | null;
+  totalTasks: number;
+  completedTasks: number;
+  totalPoints: number;
+  completedPoints: number;
+}
+
+export interface MilestoneItem {
+  id: number;
+  workspaceId: number;
+  projectId: number;
+  projectKey: string;
+  projectName: string;
+  title: string;
+  description: string;
+  dueDate: string | null;
+  status: 'open' | 'completed';
+  createdAt: string;
+}
+
+export interface DocumentItem {
+  id: number;
+  workspaceId: number;
+  projectId: number | null;
+  projectKey: string | null;
+  parentId: number | null;
+  title: string;
+  content: string;
+  updatedByName: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DocumentVersion {
+  id: number;
+  versionNumber: number;
+  title: string;
+  content: string;
+  createdAt: string;
+  savedByName: string | null;
+}
+
+export interface ChannelItem {
+  id: number;
+  workspaceId: number;
+  projectId: number | null;
+  name: string;
+  slug: string;
+  description: string;
+  channelType: 'public' | 'project';
+  createdAt: string;
+}
+
+export interface ChannelMessage {
+  id: number;
+  workspaceId: number;
+  channelId: number;
+  parentId: number | null;
+  authorId: number | null;
+  authorName: string | null;
+  authorAvatarColor: string | null;
+  body: string;
+  isPinned: boolean;
+  editedAt: string | null;
+  createdAt: string;
+}
+
+export interface NotificationItem {
+  id: number;
+  workspaceId: number;
+  userId: number;
+  title: string;
+  body: string;
+  linkType: string | null;
+  linkId: number | null;
+  readAt: string | null;
+  createdAt: string;
+}
+
+export interface AutomationRule {
+  id: number;
+  workspaceId: number;
+  projectId: number | null;
+  name: string;
+  enabled: boolean;
+  triggerType:
+    | 'task.created'
+    | 'task.status_changed'
+    | 'task.priority_changed'
+    | 'sprint.started';
+  conditionJson: string;
+  actionType:
+    | 'set_priority'
+    | 'assign_user'
+    | 'send_notification'
+    | 'post_channel_message';
+  actionJson: string;
+  createdAt: string;
+}
+
+export interface AutomationExecution {
+  id: number;
+  workspaceId: number;
+  ruleId: number;
+  triggerEvent: string;
+  status: 'succeeded' | 'skipped' | 'failed';
+  summary: string;
+  createdAt: string;
+}
+
+export interface OnlineUser {
+  id: number;
+  name: string;
+  avatarColor: string;
+  activeDocId: number | null;
+}
+

@@ -4,6 +4,7 @@ import { api } from '../lib/api.ts';
 import type {
   ActivityEntry,
   ProjectItem,
+  SprintItem,
   TaskComment,
   TaskIssueType,
   TaskItem,
@@ -16,6 +17,7 @@ interface TaskDetailDrawerProps {
   workspaceId: number;
   task: TaskItem | null;
   project: ProjectItem | null;
+  sprints: SprintItem[];
   members: WorkspaceMember[];
   canWrite: boolean;
   onClose: () => void;
@@ -27,6 +29,7 @@ export function TaskDetailDrawer({
   workspaceId,
   task,
   project,
+  sprints,
   members,
   canWrite,
   onClose,
@@ -36,6 +39,7 @@ export function TaskDetailDrawer({
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [statusId, setStatusId] = useState<number>(0);
+  const [sprintId, setSprintId] = useState<string>('');
   const [priority, setPriority] = useState<TaskPriority>('medium');
   const [issueType, setIssueType] = useState<TaskIssueType>('task');
   const [assigneeId, setAssigneeId] = useState<string>('');
@@ -54,6 +58,7 @@ export function TaskDetailDrawer({
     setTitle(task.title);
     setDescription(task.description);
     setStatusId(task.statusId);
+    setSprintId(task.sprintId ? String(task.sprintId) : '');
     setPriority(task.priority);
     setIssueType(task.issueType);
     setAssigneeId(task.assigneeId ? String(task.assigneeId) : '');
@@ -90,6 +95,7 @@ export function TaskDetailDrawer({
         title: title.trim(),
         description,
         statusId,
+        sprintId: sprintId ? Number(sprintId) : null,
         priority,
         issueType,
         assigneeId: assigneeId ? Number(assigneeId) : null,
@@ -297,6 +303,31 @@ export function TaskDetailDrawer({
                       {m.name} ({m.email})
                     </option>
                   ))}
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="edit-task-sprint"
+                  className="block text-xs font-medium text-slate-500 dark:text-slate-400"
+                >
+                  Sprint
+                </label>
+                <select
+                  id="edit-task-sprint"
+                  disabled={!canWrite}
+                  value={sprintId}
+                  onChange={(e) => setSprintId(e.target.value)}
+                  className="w-full h-9 px-3 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                >
+                  <option value="">Backlog (No Sprint)</option>
+                  {sprints
+                    .filter((s) => s.projectId === task.projectId)
+                    .map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ({s.status})
+                      </option>
+                    ))}
                 </select>
               </div>
 

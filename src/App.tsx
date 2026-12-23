@@ -1,10 +1,14 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
   Activity,
+  Bell,
   ChevronDown,
   Command,
+  FileText,
   FolderKanban,
+  Gauge,
+  Hash,
   LayoutGrid,
   List,
   LogOut,
@@ -16,8 +20,12 @@ import {
   UserPlus,
   Users,
   X,
+  Zap,
 } from 'lucide-react';
 import { AuthView } from './components/AuthView.tsx';
+import { AutomationsView } from './components/AutomationsView.tsx';
+import { ChannelsView } from './components/ChannelsView.tsx';
+import { DocumentsView } from './components/DocumentsView.tsx';
 import { KanbanBoard } from './components/KanbanBoard.tsx';
 import {
   CommandPalette,
@@ -25,14 +33,32 @@ import {
   CreateTaskModal,
   CreateWorkspaceModal,
 } from './components/Modals.tsx';
+import { SprintsView } from './components/SprintsView.tsx';
 import { TaskDetailDrawer } from './components/TaskDetailDrawer.tsx';
 import { TaskListView } from './components/TaskListView.tsx';
 import { UserAvatar } from './components/TaskPrimitives.tsx';
-import { api, setInMemoryToken } from './lib/api.ts';
-import { auth, logOutFirebase } from './lib/firebase.ts';
+import { api, getInMemoryToken, setInMemoryToken } from './lib/api.ts';
+import {
+  consumeFirebaseRedirectResult,
+  getFirebaseAuth,
+  initAuthRuntime,
+  logOutFirebase,
+} from './lib/firebase.ts';
+import {
+  useWorkspaceSocket,
+  type WorkspaceSocketEvent,
+} from './lib/useWorkspaceSocket.ts';
 import type {
   ActivityEntry,
+  AutomationExecution,
+  AutomationRule,
+  ChannelItem,
+  ChannelMessage,
+  DocumentItem,
+  MilestoneItem,
+  NotificationItem,
   ProjectItem,
+  SprintItem,
   TaskItem,
   TaskPriority,
   UserProfile,
@@ -42,7 +68,14 @@ import type {
   WorkspaceSummary,
 } from './types/workspace.ts';
 
-type MainSection = 'issues' | 'members' | 'activity';
+type MainSection =
+  | 'issues'
+  | 'sprints'
+  | 'documents'
+  | 'channels'
+  | 'automations'
+  | 'members'
+  | 'activity';
 type IssueViewMode = 'board' | 'list';
 
 export default function App() {
@@ -56,7 +89,13 @@ export default function App() {
   });
 
   const [authReady, setAuthReady] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
+  const currentUserUidRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    currentUserUidRef.current = user?.uid ?? null;
+  }, [user]);
 
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<number | null>(
@@ -68,6 +107,34 @@ export default function App() {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [activity, setActivity] = useState<ActivityEntry[]>([]);
 
+  const [sprints, setSprints] = useState<SprintItem[]>([]);
+  const [milestones, setMilestones] = useState<MilestoneItem[]>([]);
+  const [documents, setDocuments] = useState<DocumentItem[]>([]);
+  const [channels, setChannels] = useState<ChannelItem[]>([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [automationRules, setAutomationRules] = useState<AutomationRule[]>([]);
+  const [automationExecutions, setAutomationExecutions] = useState<
+    AutomationExecution[]
+  >([]);
+
+  const [incomingDocPatch, setIncomingDocPatch] = useState<{
+    docId: number;
+    title: string | null;
+    content: string;
+    actorName: string;
+  } | null>(null);
+
+  const [incomingMessageEvent, setIncomingMessageEvent] = useState<{
+    type: 'created' | 'updated' | 'deleted';
+    channelId: number;
+    message?: ChannelMessage;
+    messageId?: number;
+  } | null>(null);
+
+  const [typingUsers, setTypingUsers] = useState<
+    Array<{ channelId: number; userId: number; userName: string }>
+  >([]);
+
   const [section, setSection] = useState<MainSection>('issues');
   const [viewMode, setViewMode] = useState<IssueViewMode>('board');
   const [searchQuery, setSearchQuery] = useState('');
@@ -78,6 +145,7 @@ export default function App() {
 
   const [sidebarOpenMobile, setSidebarOpenMobile] = useState(false);
   const [wsDropdownOpen, setWsDropdownOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
   const [newWsModalOpen, setNewWsModalOpen] = useState(false);
   const [newProjModalOpen, setNewProjModalOpen] = useState(false);
   const [newTaskModalOpen, setNewTaskModalOpen] = useState(false);
@@ -87,7 +155,8 @@ export default function App() {
   const [commandOpen, setCommandOpen] = useState(false);
 
   const [inviteEmail, setInviteEmail] = useState('');
-  const [inviteRole, setInviteRole] = useState<Exclude<WorkspaceRole, 'owner'>>('member');
+  const [inviteRole, setInviteRole] =
+    useState<Exclude<WorkspaceRole, 'owner'>>('member');
   const [inviting, setInviting] = useState(false);
   const [inviteMessage, setInviteMessage] = useState<string | null>(null);
 
@@ -97,18 +166,99 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      if (fbUser) {
-        try {
-          const me = await api.getMe();
-          setUser(me.user);
-        } catch {
-          setUser(null);
+    let cancelled = false;
+    let unsubscribeAuth: (() => void) | null = null;
+
+    async function bootstrapAuth() {
+      await initAuthRuntime();
+
+      if (typeof window !== 'undefined') {
+        const params = new URLSearchParams(window.location.search);
+        const googleAuthStatus = params.get('googleAuth');
+        const googleAuthErr = params.get('googleAuthError');
+
+        if (googleAuthStatus || googleAuthErr) {
+          window.history.replaceState({}, '', window.location.pathname || '/');
+        }
+
+        if (googleAuthErr && !cancelled) {
+          setAuthError(googleAuthErr);
+        } else if (googleAuthStatus === 'success') {
+          try {
+            const session = await api.exchangeGoogleOAuthSession();
+            if (!cancelled) {
+              setInMemoryToken(session.token);
+              setUser(session.user);
+              setAuthReady(true);
+              return;
+            }
+          } catch (err) {
+            if (!cancelled) {
+              setAuthError(
+                err instanceof Error
+                  ? err.message
+                  : 'Unable to complete Google sign-in.',
+              );
+            }
+          }
         }
       }
-      setAuthReady(true);
-    });
-    return () => unsub();
+
+      const redirectCred = await consumeFirebaseRedirectResult();
+      if (redirectCred && !cancelled) {
+        try {
+          const me = await api.getMe();
+          if (!cancelled) {
+            setUser(me.user);
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setAuthError(
+              err instanceof Error
+                ? err.message
+                : 'Google sign-in verification failed on the server.',
+            );
+          }
+        }
+      }
+
+      const fbAuth = await getFirebaseAuth();
+      if (cancelled) return;
+
+      unsubscribeAuth = onAuthStateChanged(fbAuth, async (fbUser) => {
+        if (cancelled) return;
+        if (getInMemoryToken()) {
+          setAuthReady(true);
+          return;
+        }
+        if (fbUser) {
+          if (currentUserUidRef.current === fbUser.uid) {
+            setAuthReady(true);
+            return;
+          }
+          try {
+            const me = await api.getMe();
+            if (!cancelled) {
+              setUser(me.user);
+            }
+          } catch {
+            if (!cancelled) {
+              setUser(null);
+            }
+          }
+        }
+        if (!cancelled) {
+          setAuthReady(true);
+        }
+      });
+    }
+
+    void bootstrapAuth();
+
+    return () => {
+      cancelled = true;
+      unsubscribeAuth?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -120,11 +270,101 @@ export default function App() {
       if (e.key === 'Escape') {
         setCommandOpen(false);
         setWsDropdownOpen(false);
+        setNotifOpen(false);
       }
     }
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
+
+  const handleSocketEvent = useCallback((event: WorkspaceSocketEvent) => {
+    if (event.type === 'task:created') {
+      const task = event.payload['task'] as TaskItem | undefined;
+      if (task) {
+        setTasks((prev) =>
+          prev.some((t) => t.id === task.id) ? prev : [task, ...prev],
+        );
+      }
+    } else if (event.type === 'task:updated') {
+      const task = event.payload['task'] as TaskItem | undefined;
+      if (task) {
+        setTasks((prev) => prev.map((t) => (t.id === task.id ? task : t)));
+        setSelectedTask((prev) => (prev && prev.id === task.id ? task : prev));
+      }
+    } else if (event.type === 'task:deleted') {
+      const deletedId = Number(event.payload['deletedId']);
+      if (Number.isInteger(deletedId)) {
+        setTasks((prev) => prev.filter((t) => t.id !== deletedId));
+      }
+    } else if (event.type === 'doc:patch') {
+      setIncomingDocPatch({
+        docId: Number(event.payload['docId']),
+        title:
+          typeof event.payload['title'] === 'string'
+            ? event.payload['title']
+            : null,
+        content: String(event.payload['content'] ?? ''),
+        actorName: String(event.payload['actorName'] ?? 'Teammate'),
+      });
+    } else if (event.type === 'doc:created' || event.type === 'doc:updated') {
+      const doc = event.payload['document'] as DocumentItem | undefined;
+      if (doc) {
+        setDocuments((prev) =>
+          prev.some((d) => d.id === doc.id)
+            ? prev.map((d) => (d.id === doc.id ? { ...d, ...doc } : d))
+            : [doc, ...prev],
+        );
+      }
+    } else if (event.type === 'channel:created') {
+      const ch = event.payload['channel'] as ChannelItem | undefined;
+      if (ch) {
+        setChannels((prev) =>
+          prev.some((c) => c.id === ch.id) ? prev : [...prev, ch],
+        );
+      }
+    } else if (event.type === 'message:created') {
+      setIncomingMessageEvent({
+        type: 'created',
+        channelId: Number(event.payload['channelId']),
+        message: event.payload['message'] as ChannelMessage,
+      });
+    } else if (event.type === 'message:updated') {
+      setIncomingMessageEvent({
+        type: 'updated',
+        channelId: Number(event.payload['channelId']),
+        message: event.payload['message'] as ChannelMessage,
+      });
+    } else if (event.type === 'message:deleted') {
+      setIncomingMessageEvent({
+        type: 'deleted',
+        channelId: Number(event.payload['channelId']),
+        messageId: Number(event.payload['messageId']),
+      });
+    } else if (event.type === 'typing:update') {
+      const channelId = Number(event.payload['channelId']);
+      const userId = Number(event.payload['userId']);
+      const userName = String(event.payload['userName'] ?? 'Member');
+      const isTyping = Boolean(event.payload['isTyping']);
+      setTypingUsers((prev) => {
+        const filtered = prev.filter(
+          (t) => !(t.channelId === channelId && t.userId === userId),
+        );
+        return isTyping
+          ? [...filtered, { channelId, userId, userName }]
+          : filtered;
+      });
+    } else if (event.type === 'notification:created') {
+      const notif = event.payload['notification'] as NotificationItem | undefined;
+      if (notif) {
+        setNotifications((prev) =>
+          prev.some((n) => n.id === notif.id) ? prev : [notif, ...prev],
+        );
+      }
+    }
+  }, []);
+
+  const { connected: socketConnected, onlineUsers, sendSocketMessage } =
+    useWorkspaceSocket(activeWorkspaceId, Boolean(user), handleSocketEvent);
 
   const loadWorkspaces = useCallback(async (preferredId?: number) => {
     setBannerError(null);
@@ -160,6 +400,13 @@ export default function App() {
       setProjects([]);
       setTasks([]);
       setMembers([]);
+      setSprints([]);
+      setMilestones([]);
+      setDocuments([]);
+      setChannels([]);
+      setNotifications([]);
+      setAutomationRules([]);
+      setAutomationExecutions([]);
     }
   }, [user, loadWorkspaces]);
 
@@ -167,16 +414,40 @@ export default function App() {
     setLoadingWorkspace(true);
     setBannerError(null);
     try {
-      const [detailsRes, projectsRes, tasksRes, activityRes] = await Promise.all([
+      const [
+        detailsRes,
+        projectsRes,
+        tasksRes,
+        activityRes,
+        sprintsRes,
+        milestonesRes,
+        docsRes,
+        channelsRes,
+        notifRes,
+        autoRes,
+      ] = await Promise.all([
         api.getWorkspaceDetails(wsId),
         api.listProjects(wsId),
         api.listTasks(wsId),
         api.listActivity(wsId),
+        api.listSprints(wsId),
+        api.listMilestones(wsId),
+        api.listDocuments(wsId),
+        api.listChannels(wsId),
+        api.listNotifications(wsId),
+        api.listAutomations(wsId),
       ]);
       setMembers(detailsRes.members);
       setProjects(projectsRes.projects);
       setTasks(tasksRes.tasks);
       setActivity(activityRes.activity);
+      setSprints(sprintsRes.sprints);
+      setMilestones(milestonesRes.milestones);
+      setDocuments(docsRes.documents);
+      setChannels(channelsRes.channels);
+      setNotifications(notifRes.notifications);
+      setAutomationRules(autoRes.rules);
+      setAutomationExecutions(autoRes.executions);
       setActiveProjectId((prev) =>
         prev && projectsRes.projects.some((p) => p.id === prev) ? prev : null,
       );
@@ -215,6 +486,11 @@ export default function App() {
   const canAdmin = Boolean(
     activeWorkspace &&
       (activeWorkspace.role === 'owner' || activeWorkspace.role === 'admin'),
+  );
+
+  const unreadNotifCount = useMemo(
+    () => notifications.filter((n) => !n.readAt).length,
+    [notifications],
   );
 
   const filteredTasks = useMemo(() => {
@@ -274,12 +550,16 @@ export default function App() {
   ) {
     if (!activeWorkspaceId) return;
     const res = await api.createTask(activeWorkspaceId, projectId, input);
-    setTasks((prev) => [res.task, ...prev]);
+    setTasks((prev) =>
+      prev.some((t) => t.id === res.task.id) ? prev : [res.task, ...prev],
+    );
     setProjects((prev) =>
       prev.map((p) =>
         p.id === projectId ? { ...p, taskCount: p.taskCount + 1 } : p,
       ),
     );
+    const autoRes = await api.listAutomations(activeWorkspaceId);
+    setAutomationExecutions(autoRes.executions);
   }
 
   async function handleMoveTaskStatus(
@@ -313,6 +593,12 @@ export default function App() {
       if (selectedTask?.id === task.id) {
         setSelectedTask(res.task);
       }
+      const [sprintsRes, autoRes] = await Promise.all([
+        api.listSprints(activeWorkspaceId),
+        api.listAutomations(activeWorkspaceId),
+      ]);
+      setSprints(sprintsRes.sprints);
+      setAutomationExecutions(autoRes.executions);
     } catch (err) {
       setTasks(previousTasks);
       setBannerError(
@@ -321,10 +607,7 @@ export default function App() {
     }
   }
 
-  async function handleChangePriority(
-    task: TaskItem,
-    priority: TaskPriority,
-  ) {
+  async function handleChangePriority(task: TaskItem, priority: TaskPriority) {
     if (!activeWorkspaceId || !canWrite) return;
     const previousTasks = tasks;
     setTasks((prev) =>
@@ -368,6 +651,32 @@ export default function App() {
     }
   }
 
+  const emitDocFocus = useCallback(
+    (docId: number | null) => {
+      sendSocketMessage({ type: 'doc:focus', docId });
+    },
+    [sendSocketMessage],
+  );
+
+  const emitDocPatch = useCallback(
+    (docId: number, docTitle: string, docContent: string) => {
+      sendSocketMessage({
+        type: 'doc:patch',
+        docId,
+        title: docTitle,
+        content: docContent,
+      });
+    },
+    [sendSocketMessage],
+  );
+
+  const emitTyping = useCallback(
+    (channelId: number, isTyping: boolean) => {
+      sendSocketMessage({ type: 'typing', channelId, isTyping });
+    },
+    [sendSocketMessage],
+  );
+
   if (!authReady) {
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center">
@@ -382,16 +691,30 @@ export default function App() {
     return (
       <AuthView
         theme={theme}
+        initialError={authError}
         onToggleTheme={() =>
           setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
         }
         onAuthenticated={(loggedInUser, localToken) => {
+          setAuthError(null);
           setInMemoryToken(localToken);
           setUser(loggedInUser);
         }}
       />
     );
   }
+
+  const sectionTitleMap: Record<MainSection, string> = {
+    issues: activeProject
+      ? `${activeProject.name} (${activeProject.key})`
+      : 'All Issues',
+    sprints: 'Sprints & Milestones',
+    documents: 'Documents & Wiki',
+    channels: 'Team Channels',
+    automations: 'Automations',
+    members: 'Members & Access',
+    activity: 'Workspace Activity',
+  };
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex">
@@ -496,6 +819,82 @@ export default function App() {
               <span>All Issues</span>
               <span className="ml-auto font-mono text-xs tabular-nums text-slate-400">
                 {tasks.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSection('sprints');
+                setSidebarOpenMobile(false);
+              }}
+              className={`w-full px-3 py-2 text-sm rounded-lg flex items-center gap-2.5 transition-colors ${
+                section === 'sprints'
+                  ? 'bg-slate-100 dark:bg-slate-800 font-medium text-slate-900 dark:text-white'
+                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <Gauge className="h-4 w-4 shrink-0" />
+              <span>Sprints</span>
+              <span className="ml-auto font-mono text-xs tabular-nums text-slate-400">
+                {sprints.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSection('documents');
+                setSidebarOpenMobile(false);
+              }}
+              className={`w-full px-3 py-2 text-sm rounded-lg flex items-center gap-2.5 transition-colors ${
+                section === 'documents'
+                  ? 'bg-slate-100 dark:bg-slate-800 font-medium text-slate-900 dark:text-white'
+                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <FileText className="h-4 w-4 shrink-0" />
+              <span>Documents</span>
+              <span className="ml-auto font-mono text-xs tabular-nums text-slate-400">
+                {documents.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSection('channels');
+                setSidebarOpenMobile(false);
+              }}
+              className={`w-full px-3 py-2 text-sm rounded-lg flex items-center gap-2.5 transition-colors ${
+                section === 'channels'
+                  ? 'bg-slate-100 dark:bg-slate-800 font-medium text-slate-900 dark:text-white'
+                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <Hash className="h-4 w-4 shrink-0" />
+              <span>Channels</span>
+              <span className="ml-auto font-mono text-xs tabular-nums text-slate-400">
+                {channels.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSection('automations');
+                setSidebarOpenMobile(false);
+              }}
+              className={`w-full px-3 py-2 text-sm rounded-lg flex items-center gap-2.5 transition-colors ${
+                section === 'automations'
+                  ? 'bg-slate-100 dark:bg-slate-800 font-medium text-slate-900 dark:text-white'
+                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <Zap className="h-4 w-4 shrink-0" />
+              <span>Automations</span>
+              <span className="ml-auto font-mono text-xs tabular-nums text-slate-400">
+                {automationRules.length}
               </span>
             </button>
 
@@ -638,7 +1037,7 @@ export default function App() {
       </aside>
 
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="h-14 px-4 lg:px-6 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4">
+        <header className="h-14 px-4 lg:px-6 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4 relative">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -657,13 +1056,7 @@ export default function App() {
                 <>
                   <span className="text-slate-300 dark:text-slate-700">/</span>
                   <span className="font-display font-semibold text-slate-900 dark:text-white truncate">
-                    {section === 'members'
-                      ? 'Members & Access'
-                      : section === 'activity'
-                        ? 'Workspace Activity'
-                        : activeProject
-                          ? `${activeProject.name} (${activeProject.key})`
-                          : 'All Issues'}
+                    {sectionTitleMap[section]}
                   </span>
                 </>
               )}
@@ -671,6 +1064,78 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
+            {activeWorkspace && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setNotifOpen((o) => !o)}
+                  className="inline-flex items-center gap-1.5 h-9 px-3 text-xs text-slate-600 dark:text-slate-300 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  aria-label="Notifications"
+                >
+                  <Bell className="h-3.5 w-3.5" />
+                  {unreadNotifCount > 0 && (
+                    <span className="font-mono text-xs tabular-nums font-semibold text-blue-600 dark:text-blue-400">
+                      {unreadNotifCount}
+                    </span>
+                  )}
+                </button>
+
+                {notifOpen && (
+                  <div className="absolute right-0 top-11 z-50 w-80 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-lg p-3 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-slate-900 dark:text-white">
+                        Notifications
+                      </span>
+                      {unreadNotifCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await api.markAllNotificationsRead(
+                              activeWorkspace.id,
+                            );
+                            setNotifications((prev) =>
+                              prev.map((n) => ({
+                                ...n,
+                                readAt: n.readAt ?? new Date().toISOString(),
+                              })),
+                            );
+                          }}
+                          className="text-xs text-blue-600 dark:text-blue-400 hover:underline"
+                        >
+                          Mark all read
+                        </button>
+                      )}
+                    </div>
+                    <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                      {notifications.length === 0 ? (
+                        <p className="py-6 text-center text-xs text-slate-400">
+                          No notifications yet.
+                        </p>
+                      ) : (
+                        notifications.map((n) => (
+                          <div
+                            key={n.id}
+                            className={`py-2.5 text-xs space-y-0.5 ${
+                              n.readAt ? 'opacity-60' : ''
+                            }`}
+                          >
+                            <div className="font-medium text-slate-900 dark:text-white">
+                              {n.title}
+                            </div>
+                            {n.body && (
+                              <div className="text-slate-500 dark:text-slate-400">
+                                {n.body}
+                              </div>
+                            )}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             <button
               type="button"
               onClick={() => setCommandOpen(true)}
@@ -687,7 +1152,9 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setNewTaskProjectId(activeProject?.id ?? projects[0]?.id ?? null);
+                  setNewTaskProjectId(
+                    activeProject?.id ?? projects[0]?.id ?? null,
+                  );
                   setNewTaskStatusId(null);
                   setNewTaskModalOpen(true);
                 }}
@@ -723,8 +1190,8 @@ export default function App() {
                 Create your first workspace
               </h1>
               <p className="text-sm text-slate-600 dark:text-slate-400">
-                Workspaces isolate your projects, workflows, tasks, and team
-                members inside Strata.
+                Workspaces isolate your projects, sprints, collaborative docs,
+                channels, and automations inside Strata.
               </p>
               <button
                 type="button"
@@ -735,18 +1202,92 @@ export default function App() {
                 <span>Create Workspace</span>
               </button>
             </div>
+          ) : section === 'sprints' ? (
+            <SprintsView
+              workspaceId={activeWorkspace.id}
+              projects={projects}
+              sprints={sprints}
+              milestones={milestones}
+              tasks={tasks}
+              canWrite={canWrite}
+              onRefreshAgile={async () => {
+                const [sRes, mRes, tRes] = await Promise.all([
+                  api.listSprints(activeWorkspace.id),
+                  api.listMilestones(activeWorkspace.id),
+                  api.listTasks(activeWorkspace.id),
+                ]);
+                setSprints(sRes.sprints);
+                setMilestones(mRes.milestones);
+                setTasks(tRes.tasks);
+              }}
+              onAssignTaskToSprint={async (taskId, sprintId) => {
+                const res = await api.updateTask(activeWorkspace.id, taskId, {
+                  sprintId,
+                });
+                setTasks((prev) =>
+                  prev.map((t) => (t.id === taskId ? res.task : t)),
+                );
+                const sRes = await api.listSprints(activeWorkspace.id);
+                setSprints(sRes.sprints);
+              }}
+              onSelectTask={(t) => setSelectedTask(t)}
+            />
+          ) : section === 'documents' ? (
+            <DocumentsView
+              workspaceId={activeWorkspace.id}
+              projects={projects}
+              documents={documents}
+              onlineUsers={onlineUsers}
+              canWrite={canWrite}
+              incomingDocPatch={incomingDocPatch}
+              onRefreshDocs={async () => {
+                const dRes = await api.listDocuments(activeWorkspace.id);
+                setDocuments(dRes.documents);
+              }}
+              onEmitDocFocus={emitDocFocus}
+              onEmitDocPatch={emitDocPatch}
+            />
+          ) : section === 'channels' ? (
+            <ChannelsView
+              workspaceId={activeWorkspace.id}
+              currentUser={user}
+              channels={channels}
+              onlineUsers={onlineUsers}
+              socketConnected={socketConnected}
+              canWrite={canWrite}
+              incomingMessageEvent={incomingMessageEvent}
+              typingUsers={typingUsers}
+              onRefreshChannels={async () => {
+                const cRes = await api.listChannels(activeWorkspace.id);
+                setChannels(cRes.channels);
+              }}
+              onEmitTyping={emitTyping}
+            />
+          ) : section === 'automations' ? (
+            <AutomationsView
+              workspaceId={activeWorkspace.id}
+              projects={projects}
+              channels={channels}
+              rules={automationRules}
+              executions={automationExecutions}
+              canWrite={canWrite}
+              canAdmin={canAdmin}
+              onRefreshAutomations={async () => {
+                const aRes = await api.listAutomations(activeWorkspace.id);
+                setAutomationRules(aRes.rules);
+                setAutomationExecutions(aRes.executions);
+              }}
+            />
           ) : section === 'members' ? (
             <div className="max-w-4xl space-y-6">
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-                <div className="flex items-center justify-between gap-4">
-                  <div>
-                    <h1 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-                      Workspace Members
-                    </h1>
-                    <p className="text-sm text-slate-500 dark:text-slate-400">
-                      Manage access and roles for {activeWorkspace.name}.
-                    </p>
-                  </div>
+                <div>
+                  <h1 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
+                    Workspace Members
+                  </h1>
+                  <p className="text-sm text-slate-500 dark:text-slate-400">
+                    Manage access and roles for {activeWorkspace.name}.
+                  </p>
                 </div>
 
                 {canAdmin && (
@@ -1045,6 +1586,7 @@ export default function App() {
               ? projects.find((p) => p.id === selectedTask.projectId) ?? null
               : null
           }
+          sprints={sprints}
           members={members}
           canWrite={canWrite}
           onClose={() => setSelectedTask(null)}
