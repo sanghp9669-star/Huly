@@ -1,0 +1,72 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: strata_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${SQL_ADMIN_USER:-strata_admin}
+      POSTGRES_PASSWORD: ${SQL_ADMIN_PASSWORD:-strata_dev_password}
+      POSTGRES_DB: ${SQL_DB_NAME:-strata_workspace}
+    ports:
+      - "5432:5432"
+    volumes:
+      - strata_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${SQL_ADMIN_USER:-strata_admin} -d ${SQL_DB_NAME:-strata_workspace}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: strata_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - strata_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio:latest
+    container_name: strata_minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-strata_minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-strata_minio_secret}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - strata_minio_data:/data
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: strata_app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      SQL_HOST: postgres
+      SQL_USER: ${SQL_USER:-strata_admin}
+      SQL_PASSWORD: ${SQL_PASSWORD:-strata_dev_password}
+      SQL_DB_NAME: ${SQL_DB_NAME:-strata_workspace}
+      SQL_ADMIN_USER: ${SQL_ADMIN_USER:-strata_admin}
+      SQL_ADMIN_PASSWORD: ${SQL_ADMIN_PASSWORD:-strata_dev_password}
+    ports:
+      - "3000:3000"
+
+volumes:
+  strata_pg_data:
+  strata_redis_data:
+  strata_minio_data:
